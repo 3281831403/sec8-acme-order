@@ -31,7 +31,7 @@ def limits(mode=DEFAULT_MODE):
     """Return the caps that an order in this mode must obey."""
     if mode not in MODES:
         raise ValueError(ERROR)
-    entry = MODES[DEFAULT_MODE]
+    entry = MODES[mode]
     return {
         "mode": mode,
         "max_identifiers": entry["max_identifiers"],
@@ -44,7 +44,7 @@ def parse_identifier(value):
     text = str(value).strip()
     if not text.startswith("dns:"):
         raise ValueError(ERROR)
-    name = text[4:].strip()
+    name = text[4:].strip().lower()
     if not name or len(name) > 253 or name.endswith(".") or ".." in name:
         raise ValueError(ERROR)
     labels = name.split(".")
@@ -52,6 +52,9 @@ def parse_identifier(value):
         raise ValueError(ERROR)
     for index, label in enumerate(labels):
         if label == "*":
+            # A wildcard may only occupy the left-most label.
+            if index != 0:
+                raise ValueError(ERROR)
             continue
         if not 1 <= len(label) <= 63:
             raise ValueError(ERROR)
@@ -71,6 +74,9 @@ def create_order(store, account_id, identifiers, now, mode=DEFAULT_MODE):
     seen = set()
     for item in identifiers:
         record = parse_identifier(item)
+        # Canonical form is lowercase, so case-different duplicates merge.
+        if record["value"] in seen:
+            continue
         seen.add(record["value"])
         parsed.append(record["value"])
     if not 1 <= len(parsed) <= caps["max_identifiers"]:
@@ -100,8 +106,13 @@ def create_order(store, account_id, identifiers, now, mode=DEFAULT_MODE):
 
 
 def challenge_token(order_id, authz_id, challenge_type):
-    """A reproducible token for one challenge of one authorization."""
-    material = "%s|%s" % (order_id, authz_id)
+    """A reproducible token for one challenge of one authorization.
+
+    The token is derived from the order id, the authorization id and the
+    challenge type together, so the same triple always yields the same
+    32-character readable token while different challenge types differ.
+    """
+    material = "%s|%s|%s" % (order_id, authz_id, challenge_type)
     digest = hashlib.sha256(material.encode("utf-8")).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")[:32]
 
@@ -111,7 +122,8 @@ def answer_challenge(store, order_id, authz_id, challenge_type, now):
     order = store["orders"].get(order_id)
     if order is None:
         raise KeyError(order_id)
-    if int(now) >= order["expires"]:
+    # The expiry instant itself is still answerable; only one second later.
+    if int(now) > order["expires"]:
         raise ValueError(ERROR)
     if order["status"] == "invalid":
         raise ValueError(ERROR)
@@ -121,11 +133,18 @@ def answer_challenge(store, order_id, authz_id, challenge_type, now):
     challenge = authz["challenges"].get(challenge_type)
     if challenge is None:
         raise ValueError(ERROR)
+    # Wildcard names can only be proven through the dns-01 challenge.
+    if authz["identifier"].startswith("*.") and challenge_type != "dns-01":
+        raise ValueError(ERROR)
     if challenge["status"] == "valid":
-        challenge["status"] = "valid"
+        # Already passed: report the same state without touching anything.
+        return {"state": "valid", "order_status": order["status"]}
     challenge["status"] = "valid"
     authz["status"] = "valid"
-    if all(item["status"] == "valid" for item in order["authorizations"].values()):
+    # The order becomes ready only at the instant every authorization passes.
+    if order["status"] == "pending" and all(
+        item["status"] == "valid" for item in order["authorizations"].values()
+    ):
         order["status"] = "ready"
     return {"state": "valid", "order_status": order["status"]}
 
@@ -137,7 +156,7 @@ def finalize_order(store, order_id, certificate_key, now):
         raise KeyError(order_id)
     if order["status"] == "valid":
         return {"state": "already_valid", "certificate": order["certificate"]}
-    if order["status"] not in ("pending", "ready"):
+    if order["status"] != "ready":
         raise ValueError(ERROR)
     if int(now) > order["expires"]:
         raise ValueError(ERROR)
@@ -167,7 +186,8 @@ def order_view(store, order_id):
 
 def _refuse(result, attempted, reason):
     result["reason"] = reason
-    result["stages"] = list(STAGES)
+    # The stage record stops at the stage that refused.
+    result["stages"] = list(attempted)
     result["certificate"] = None
     return result
 
@@ -214,7 +234,7 @@ def run_order(store, account_id, identifiers, answers, certificate_key, now, mod
         kind = given.get(authz_id)
         if kind is None:
             return _refuse(result, attempted, "unauthorized")
-        if authz["identifier"].startswith("*.") and kind not in CHALLENGES:
+        if authz["identifier"].startswith("*.") and kind != "dns-01":
             return _refuse(result, attempted, "wildcard_requires_dns01")
         try:
             answer_challenge(store, order["id"], authz_id, kind, now)
